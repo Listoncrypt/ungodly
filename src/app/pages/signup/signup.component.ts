@@ -133,12 +133,26 @@ export class SignupComponent implements OnInit {
         setTimeout(async () => {
           try {
             console.log('Updating profile with twitter_followers:', this.followersCount);
-            await this.supabase.updateProfile(user.id, {
+            
+            // Check if profile already exists to avoid resetting existing balance
+            const { data: existingProfile } = await this.supabase.client
+              .from('profiles')
+              .select('balance, total_earned')
+              .eq('id', user.id)
+              .maybeSingle();
+
+            const profileUpdates: any = {
               twitter_handle: this.twitterHandle,
               twitter_followers: this.followersCount,
-              balance: combinedUser.balance,
               is_verified: this.isTwitterVerified
-            });
+            };
+
+            // Only initialize balance to 0 if the profile doesn't already have one
+            if (existingProfile?.balance === undefined || existingProfile?.balance === null) {
+              profileUpdates.balance = 0;
+            }
+
+            await this.supabase.updateProfile(user.id, profileUpdates);
             console.log('Profile updated successfully');
             this.router.navigate(['/onboarding']);
           } catch (updateErr) {

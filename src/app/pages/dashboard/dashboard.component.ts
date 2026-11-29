@@ -5,7 +5,7 @@ import { Router, RouterModule } from '@angular/router';
 import { AuthService, User } from '../../services/auth.service';
 import { SupabaseService, PlatformTask } from '../../services/supabase.service';
 import { environment } from '../../../environments/environment';
-import { take } from 'rxjs/operators';
+import { take, filter } from 'rxjs/operators';
 
 
 
@@ -128,16 +128,17 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
       this.hasTwitterSession = !!localStorage.getItem('twitter_access_token');
       if (user) {
         this.username = user.username || user.email.split('@')[0];
-        this.balance = user.balance || 0.0;
         this.verified = user.is_verified || false;
         this.isVerifiedAccount = user.is_verified || false;
         this.tasksComplete = user.tasks_completed || 0;
         this.earnings = user.total_earned || 0.0;
-        this.withdrawals = user.total_withdrawn || 0.0;
         this.isAdmin = user.role === 'admin';
         this.userInitial = this.username.charAt(0).toUpperCase();
 
-        // Always fetch fresh balance directly from DB to ensure it's up to date
+        // 1. Load user withdrawals first to accurately calculate total withdrawn
+        await this.loadUserWithdrawals(user.id);
+
+        // 2. Fetch fresh profile directly from DB and reconcile/auto-heal balance if desynced
         try {
           const { data: freshProfile } = await this.supabase.client
             .from('profiles')
@@ -145,12 +146,24 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
             .eq('id', user.id)
             .single();
           if (freshProfile) {
-            this.balance = freshProfile.balance || 0.0;
             this.earnings = freshProfile.total_earned || 0.0;
             this.tasksComplete = freshProfile.tasks_completed || 0;
+
+            const dbBalance = freshProfile.balance !== undefined && freshProfile.balance !== null ? freshProfile.balance : 0.0;
+            const netEarnings = Math.max(0, this.earnings - this.withdrawals);
+
+            // Auto-heal: If DB balance was reset or is lower than lifetime net earnings (earned - withdrawn)
+            if (netEarnings > dbBalance) {
+              console.log(`[Dashboard] Auto-healing desynced balance: DB had $${dbBalance}, restoring to $${netEarnings}`);
+              this.balance = netEarnings;
+              this.supabase.updateProfile(user.id, { balance: netEarnings }).catch(e => console.warn('Could not persist healed balance in DB:', e));
+            } else {
+              this.balance = dbBalance;
+            }
           }
         } catch (e) {
           console.warn('Could not refresh balance from DB', e);
+          this.balance = user.balance || 0.0;
         }
 
 
@@ -207,27 +220,16 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
           console.error('Critical error loading tasks:', err);
         }
 
-        // Load user withdrawals
-        try {
-          this.userWithdrawals = await this.supabase.getUserWithdrawals(user.id);
-        } catch (err) {
-          console.error('Error loading withdrawals:', err);
-        }
-
-        // Subscribe to real-time withdrawal status updates
+        // Subscribe to real-time withdrawal updates
         this.supabase.client
           .channel(`withdrawals:user_id=eq.${user.id}`)
           .on('postgres_changes', {
-            event: 'UPDATE',
+            event: '*',
             schema: 'public',
             table: 'withdrawals',
             filter: `user_id=eq.${user.id}`
-          }, (payload: any) => {
-            const updated = payload.new;
-            const idx = this.userWithdrawals.findIndex((w: any) => w.id === updated.id);
-            if (idx !== -1) {
-              this.userWithdrawals[idx] = updated;
-            }
+          }, async (_payload: any) => {
+            await this.loadUserWithdrawals(user.id);
           })
           .subscribe();
       }
@@ -504,39 +506,72 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
       alert('Minimum withdrawal is $5.');
       return;
     }
-    if (!this.withdrawalForm.solanaAddress) {
-      alert('Please provide a Solana address.');
+    if (!this.withdrawalForm.solanaAddress || !this.withdrawalForm.solanaAddress.trim()) {
+      alert('Please provide a valid Solana address.');
       return;
     }
-    if (this.balance < this.withdrawalForm.amount) {
-      alert('Insufficient balance.');
+
+    const currentUser = await this.authService.currentUser$.pipe(
+      filter((u): u is User => u !== undefined && u !== null),
+      take(1)
+    ).toPromise();
+
+    if (!currentUser) {
+      alert('Not authenticated. Please log in again.');
       return;
     }
+
+    // Refresh profile to verify fresh live balance from DB before submitting
+    let currentBalance = this.balance;
+    try {
+      const { data: freshProfile } = await this.supabase.client
+        .from('profiles')
+        .select('balance, total_earned')
+        .eq('id', currentUser.id)
+        .single();
+      if (freshProfile) {
+        const dbBal = freshProfile.balance !== undefined && freshProfile.balance !== null ? freshProfile.balance : 0;
+        const netBal = Math.max(0, (freshProfile.total_earned || 0) - this.withdrawals);
+        currentBalance = Math.max(dbBal, netBal);
+        this.balance = currentBalance;
+      }
+    } catch (e) {
+      console.warn('Could not verify fresh balance before withdrawal:', e);
+    }
+
+    if (currentBalance < this.withdrawalForm.amount) {
+      alert(`Insufficient balance. Your available balance is $${currentBalance.toFixed(2)}.`);
+      return;
+    }
+
+    const withdrawAmount = Number(this.withdrawalForm.amount);
+    const solAddress = this.withdrawalForm.solanaAddress.trim();
 
     try {
-      await this.supabase.createWithdrawal(this.withdrawalForm.amount, this.withdrawalForm.solanaAddress);
-
-      this.balance -= this.withdrawalForm.amount;
-      this.withdrawals += this.withdrawalForm.amount;
-
-      this.authService.currentUser$.pipe(take(1)).subscribe(async (currentUser: User | null | undefined) => {
-        if (currentUser) {
-          try {
-            await this.supabase.updateProfile(currentUser.id, { balance: this.balance });
-            await this.loadUserWithdrawals(currentUser.id);
-          } catch (error) {
-            console.error('Failed to update balance:', error);
-          }
+      await this.supabase.createWithdrawal(
+        withdrawAmount,
+        solAddress,
+        {
+          id: currentUser.id,
+          email: currentUser.email,
+          twitterHandle: currentUser.twitterHandle
         }
-      });
+      );
 
-      alert(`Withdrawal of $${this.withdrawalForm.amount} submitted! It will appear as pending until the admin processes it.`);
+      const newBalance = Math.max(0, currentBalance - withdrawAmount);
+      this.balance = newBalance;
 
-      this.withdrawalForm.amount = 40;
+      await this.supabase.updateProfile(currentUser.id, { balance: newBalance });
+      await this.loadUserWithdrawals(currentUser.id);
+
+      alert(`Withdrawal of $${withdrawAmount.toFixed(2)} submitted successfully! It will appear as pending until processed.`);
+
+      this.withdrawalForm.amount = 5;
       this.withdrawalForm.solanaAddress = '';
-    } catch (error) {
-      console.error('Withdrawal failed', error);
-      alert('Failed to submit withdrawal request.');
+    } catch (error: any) {
+      console.error('Withdrawal failed:', error);
+      const msg = error?.message || error?.error_description || 'Unable to submit withdrawal request';
+      alert(`Withdrawal failed: ${msg}`);
     }
   }
 

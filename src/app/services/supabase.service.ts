@@ -341,22 +341,64 @@ export class SupabaseService {
     return data.publicUrl;
   }
 
-  async createWithdrawal(amount: number, solanaAddress: string) {
+  async createWithdrawal(
+    amount: number,
+    solanaAddress: string,
+    userInfo?: { id?: string; email?: string; twitterHandle?: string }
+  ) {
+    let userId = userInfo?.id || this.currentUser?.id;
+    let email = userInfo?.email || this.currentUser?.email;
+    let twitterHandle = userInfo?.twitterHandle || this.currentProfile?.twitter_handle;
+
+    if (!userId || !email) {
+      try {
+        const { data: { user } } = await this.supabase.auth.getUser();
+        if (user) {
+          userId = userId || user.id;
+          email = email || user.email;
+        }
+      } catch (e) {
+        console.warn('[SupabaseService] Could not fetch user from session in createWithdrawal:', e);
+      }
+    }
+
+    if (!userId) {
+      throw new Error('User authentication required. Please log in again.');
+    }
+
+    if (!twitterHandle) {
+      try {
+        const { data: profile } = await this.supabase
+          .from('profiles')
+          .select('twitter_handle, email')
+          .eq('id', userId)
+          .maybeSingle();
+        if (profile) {
+          twitterHandle = profile.twitter_handle || '';
+          email = email || profile.email;
+        }
+      } catch (e) {
+        console.warn('[SupabaseService] Could not fetch profile in createWithdrawal:', e);
+      }
+    }
+
     const { data, error } = await this.supabase
       .from('withdrawals')
       .insert([
         {
-          user_id: this.currentUser?.id,
-          email: this.currentUser?.email,
-          twitter_handle: this.currentProfile?.twitter_handle,
+          user_id: userId,
+          email: email || '',
+          twitter_handle: twitterHandle || '',
           amount: amount,
           solana_address: solanaAddress,
-          status: 'pending',
-          created_at: new Date().toISOString()
+          status: 'pending'
         }
       ]);
 
-    if (error) throw error;
+    if (error) {
+      console.error('[SupabaseService] createWithdrawal error from Supabase:', error);
+      throw error;
+    }
     return data;
   }
 

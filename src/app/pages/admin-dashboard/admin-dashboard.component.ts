@@ -206,7 +206,8 @@ export class AdminDashboardComponent implements OnInit, AfterViewInit, OnDestroy
   }
 
   async clearLegacyBonuses() {
-    if (confirm('Are you sure you want to deduct $5 from all user balances? This will reconcile legacy bonuses.')) {
+    const confirmation = prompt('WARNING: This will deduct $5 from EVERY user account. Type "DEDUCT" to proceed:');
+    if (confirmation === 'DEDUCT') {
       try {
         await this.supabase.fixLegacyBalances();
         alert('Legacy bonuses cleared successfully!');
